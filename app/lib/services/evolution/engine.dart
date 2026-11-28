@@ -26,6 +26,7 @@ import 'dart:math';
 
 import 'allele_model.dart';
 import 'genome.dart';
+import 'hall_of_fame.dart';
 import 'objectives.dart';
 import 'pools.dart';
 import 'settings.dart';
@@ -41,14 +42,24 @@ abstract class GenomeEvaluator {
   /// иначе — причина, по которой прогон не стартует (её показывает экран).
   Future<String?> prepare();
 
+  /// Подготовка с учётом состава посева: приватным геномам аккаунты WARP не
+  /// нужны. Старые оценщики достаточно реализуют [prepare].
+  Future<String?> prepareFor(List<Genome> genomes) => prepare();
+
   /// [attempts] проб на каждый геном. Возвращает наблюдения ПО ИНДЕКСУ входа
   /// (короткий список = пробы не дошли). Наблюдения прилетают и через [onOne],
-  /// чтобы UI жил во время долгого rung'а.
+  /// чтобы UI жил во время долгого rung'а. [onOne] вызывается до возврата и в
+  /// том же порядке, что и наблюдения этого индекса в результате.
+  ///
+  /// Оценщик проверяет [cancelled] и [budgetExceeded] между узлами и пробами.
+  /// При остановке он возвращает уже сделанные наблюдения и добавляет честный
+  /// `Observation.failed` тем, кто остался без пробы.
   Future<List<List<Observation>>> evaluate(
     List<Genome> genomes, {
     required int attempts,
     void Function(int index, Observation observation)? onOne,
     bool Function()? cancelled,
+    bool Function()? budgetExceeded,
   });
 
   /// Сброс ресурсов. Владелец — экран: движок НЕ гасит оценщик между
@@ -121,6 +132,109 @@ String topReasons(Map<String, int> counts, {int max = 3}) {
   return [for (final e in list.take(max)) '${e.key} ×${e.value}'].join('; ');
 }
 
+int estimateVerdictsPerGeneration(EvolutionSettings settings) {
+  var alive = settings.populationSize;
+  var verdicts = 0;
+  for (final attempts in settings.rungAttempts) {
+    if (alive <= 0) break;
+    verdicts += attempts * alive;
+    alive = settings.keepOf(alive);
+  }
+  return verdicts;
+}
+
+int estimateVerdicts(EvolutionSettings settings) =>
+    estimateVerdictsPerGeneration(settings) *
+    max(0, settings.maxGenerations);
+
+int estimateRequests(
+  EvolutionSettings settings, {
+  int requestsPerVerdict = 1,
+}) =>
+    estimateVerdicts(settings) * max(1, requestsPerVerdict);
+
+class EvolutionForecast {
+  const EvolutionForecast({
+    required this.plannedVerdicts,
+    required this.observedVerdicts,
+    required this.paidVerdicts,
+    required this.remainingVerdicts,
+    required this.requestsPerVerdict,
+    required this.projectedRequests,
+    required this.budgetCappedRequests,
+    required this.generationsWithinBudget,
+    required this.budgetLimited,
+    required this.eta,
+  });
+
+  factory EvolutionForecast.estimate({
+    required EvolutionSettings settings,
+    required int requestsUsed,
+    required int observedVerdicts,
+    required int paidVerdicts,
+    required Duration activeTime,
+    required int worstCaseRequestsPerVerdict,
+  }) {
+    final planned = estimateVerdicts(settings);
+    final observed = max(0, observedVerdicts);
+    final paid = max(0, paidVerdicts);
+    final spent = max(0, requestsUsed);
+    final budget = max(0, settings.maxRequests);
+    final fallbackPrice = max(1, worstCaseRequestsPerVerdict).toDouble();
+    final price = paid == 0 ? fallbackPrice : spent / paid;
+    final remaining = max(0, planned - observed);
+    final projected = spent + price * remaining;
+    final projectedRequests = projected.ceil();
+    final budgetCappedRequests = max(
+      spent,
+      min(projectedRequests, budget),
+    );
+    final perGeneration = estimateVerdictsPerGeneration(settings);
+    final generationsWithinBudget = perGeneration == 0
+        ? max(0, settings.maxGenerations)
+        : (budget / (price * perGeneration))
+            .floor()
+            .clamp(0, max(0, settings.maxGenerations))
+            .toInt();
+    final affordableRemaining = min(
+      remaining,
+      (max(0, budget - spent) / price).floor(),
+    );
+    final eta = observed > 0 &&
+            activeTime > Duration.zero &&
+            affordableRemaining > 0
+        ? Duration(
+            microseconds: (activeTime.inMicroseconds / observed *
+                    affordableRemaining)
+                .round(),
+          )
+        : null;
+    return EvolutionForecast(
+      plannedVerdicts: planned,
+      observedVerdicts: observed,
+      paidVerdicts: paid,
+      remainingVerdicts: remaining,
+      requestsPerVerdict: price,
+      projectedRequests: projectedRequests,
+      budgetCappedRequests: budgetCappedRequests,
+      generationsWithinBudget: generationsWithinBudget,
+      budgetLimited: projected > budget,
+      eta: eta,
+    );
+  }
+
+  final int plannedVerdicts;
+  final int observedVerdicts;
+  final int paidVerdicts;
+  final int remainingVerdicts;
+  final double requestsPerVerdict;
+  final int projectedRequests;
+  final int budgetCappedRequests;
+  final int generationsWithinBudget;
+  final bool budgetLimited;
+  final Duration? eta;
+}
+
 /// Итог прогона.
 class EvolutionOutcome {
   const EvolutionOutcome({
@@ -140,6 +254,8 @@ class EvolutionOutcome {
   final bool cancelled;
 }
 
+/// Одноразовый прогон: архив, статистика и счётчик бюджета принадлежат одному
+/// экземпляру. Для нового запуска экран создаёт новый [EvolutionEngine].
 class EvolutionEngine {
   EvolutionEngine({
     required this.evaluator,
@@ -148,7 +264,15 @@ class EvolutionEngine {
     this.onGeneration,
     this.onObservation,
     this.onNote,
-  });
+    Iterable<EvolutionHallRecord> restored = const [],
+  }) {
+    for (final record in restored) {
+      _records[record.genome.key] = EvoRecord(record.genome, record.fitness)
+        ..confirmations = record.confirmations
+        ..lastConfirmedGeneration = -1
+        ..bestRung = record.bestRung;
+    }
+  }
 
   final GenomeEvaluator evaluator;
 
@@ -169,14 +293,23 @@ class EvolutionEngine {
 
   /// Посев сверх размера популяции: входит в поиск иммигрантами (§848).
   final _reserve = <Genome>[];
+  final _privateSeeds = <GenomeVerbatim>[];
+  int _privateSlots = 0;
 
   bool _cancelled = false;
+  bool _started = false;
   Completer<void>? _pauseGate;
   int _requestsUsed = 0;
+  int _observedVerdicts = 0;
+  int _paidVerdicts = 0;
+  Duration _activeTime = Duration.zero;
   String _error = '';
 
   bool get cancelled => _cancelled;
   int get requestsUsed => _requestsUsed;
+  int get observedVerdicts => _observedVerdicts;
+  int get paidVerdicts => _paidVerdicts;
+  Duration get activeTime => _activeTime;
   List<GenerationSummary> get stats => List.unmodifiable(_stats);
   List<EvoRecord> get records => List.unmodifiable(_records.values);
 
@@ -216,12 +349,19 @@ class EvolutionEngine {
   }
 
   Future<EvolutionOutcome> run(List<Genome> seeds) async {
-    final reason = await evaluator.prepare();
+    assert(!_started, 'EvolutionEngine is one-shot; create a new engine');
+    _started = true;
+    final uniqueSeeds = _dedupe([
+      for (final record in _records.values)
+        if (record.lifetime.attempts > 0) record.genome,
+      ...seeds,
+    ]);
+    final reason = await evaluator.prepareFor(uniqueSeeds);
     if (reason != null) {
       _error = reason;
       _note('старт невозможен: $reason');
       return EvolutionOutcome(
-        hallOfFame: const [],
+        hallOfFame: hallOfFame,
         stats: const [],
         requestsUsed: 0,
         generations: 0,
@@ -229,7 +369,11 @@ class EvolutionEngine {
       );
     }
     final rng = settings.rng();
-    var population = _fill(_dedupe(seeds), rng);
+    _privateSeeds
+      ..clear()
+      ..addAll(uniqueSeeds.whereType<GenomeVerbatim>());
+    _privateSlots = _privateTarget(uniqueSeeds);
+    var population = _fill(uniqueSeeds, rng);
     var generation = 0;
     while (generation < settings.maxGenerations &&
         _requestsUsed < settings.maxRequests &&
@@ -274,29 +418,54 @@ class EvolutionEngine {
         break;
       }
       final batch = [for (final k in tier) current[k]!.genome];
-      final results = await evaluator.evaluate(
-        batch,
-        attempts: attempts,
-        cancelled: () => _cancelled,
-        onOne: (i, o) {
-          if (i < 0 || i >= batch.length) return;
-          onObservation?.call(batch[i], current[batch[i].key]!, rung);
-        },
-      );
+      final streamed = <int, List<Observation>>{};
+      late final List<List<Observation>> results;
+      final watch = Stopwatch()..start();
+      try {
+        results = await evaluator.evaluate(
+          batch,
+          attempts: attempts,
+          cancelled: () => _cancelled,
+          budgetExceeded: () => _requestsUsed >= settings.maxRequests,
+          onOne: (i, o) {
+            if (i < 0 || i >= batch.length) return;
+            (streamed[i] ??= <Observation>[]).add(o);
+            _accountObservation(o);
+            onObservation?.call(batch[i], current[batch[i].key]!, rung);
+          },
+        );
+      } catch (e) {
+        final reason = 'probe session: $e';
+        _note('rung ${rung + 1}: технический сбой оценщика ($e)');
+        results = [
+          for (var i = 0; i < batch.length; i++)
+            [
+              ...?streamed[i],
+              if ((streamed[i]?.length ?? 0) < attempts)
+                Observation.failed(reason, requests: 0),
+            ],
+        ];
+      } finally {
+        watch.stop();
+        _activeTime += watch.elapsed;
+      }
       rung++;
       var aliveKeys = <String>[];
       for (var i = 0; i < batch.length; i++) {
         final g = batch[i];
         final f = current[g.key]!;
-        final obs = i < results.length ? results[i] : const <Observation>[];
+        final notified = streamed[i] ?? const <Observation>[];
+        final returned = i < results.length ? results[i] : const <Observation>[];
+        final extra = returned.length > notified.length
+            ? returned.skip(notified.length)
+            : const Iterable<Observation>.empty();
+        final obs = [...notified, ...extra];
+        for (final o in extra) {
+          _accountObservation(o);
+        }
         for (final o in obs) {
           f.add(o);
         }
-        // Бюджет — в ЗАПРОСАХ (валюта прогона): вердикт одной особи может стоить
-        // не одного GET'а, а столько, сколько источников гео проба перебрала
-        // (§844), поэтому считаем [Observation.requests], а не число вердиктов.
-        _requestsUsed +=
-            obs.fold<int>(0, (a, o) => a + (o.requests <= 0 ? 1 : o.requests));
         final rec = _records.putIfAbsent(g.key, () => EvoRecord(g, Fitness(g)));
         if (f.passRate >= settings.minPassRate &&
             rec.lastConfirmedGeneration != generation) {
@@ -310,14 +479,39 @@ class EvolutionEngine {
         if (f.passes > 0) aliveKeys.add(g.key);
       }
       keeps.add(aliveKeys.length);
-      // Отсев по Парето, а не по «лучший RTT»: у одной пробы статистики
-      // скорости нет, зато есть «прошёл / не прошёл».
-      if (aliveKeys.length > settings.keepOf(aliveKeys.length)) {
-        final scored = [for (final k in aliveKeys) current[k]!];
-        final take = settings.keepOf(scored.length);
-        final order =
-            nsga2Order(scored, targetCountry: settings.targetCountry);
-        aliveKeys = [for (final i in order.take(take)) scored[i].genome.key];
+      if (rung == 1 && aliveKeys.length * 10 < batch.length * 3) {
+        _note('после первого ранга выжило менее 30% — остальные ранги пропущены');
+        break;
+      }
+      // Отсев по Парето внутри каждого режима: WARP и приватный результат не
+      // соревнуются за одни слоты, иначе удачный WARP-прогон может вытеснить
+      // приватные серверы из следующего ранга только из-за пропорции популяции.
+      final take = settings.keepOf(aliveKeys.length);
+      if (aliveKeys.length > take) {
+        final privateAlive =
+            aliveKeys.where((k) => current[k]!.genome.isVerbatim).length;
+        final warpAlive = aliveKeys.length - privateAlive;
+        var privateTake = privateAlive == 0
+            ? 0
+            : (take * privateAlive / aliveKeys.length)
+                .round()
+                .clamp(privateAlive > 0 && take > 0 ? 1 : 0, privateAlive);
+        if (warpAlive > 0 && take > 0 && privateTake == take) privateTake--;
+        final warpTake = take - privateTake;
+        List<String> kept(bool private, int quota) {
+          final scored = [
+            for (final k in aliveKeys)
+              if (current[k]!.genome.isVerbatim == private) current[k]!,
+          ];
+          if (scored.length <= quota) {
+            return [for (final f in scored) f.genome.key];
+          }
+          final order =
+              nsga2Order(scored, targetCountry: settings.targetCountry);
+          return [for (final i in order.take(quota)) scored[i].genome.key];
+        }
+
+        aliveKeys = [...kept(false, warpTake), ...kept(true, privateTake)];
       }
       tier = aliveKeys;
     }
@@ -367,32 +561,73 @@ class EvolutionEngine {
     return summary;
   }
 
-  /// Следующее поколение: элита (μ) + потомки (λ) + иммигранты.
+  /// Следующее поколение: элита (μ) + потомки (λ) + иммигранты. WARP и
+  /// приватные геномы ранжируются и размножаются отдельно.
   List<Genome> _nextGeneration(Random rng) {
     final observed = [
       for (final r in _records.values)
         if (r.lifetime.attempts > 0) r.lifetime,
     ];
     if (observed.isEmpty) return _fill(const [], rng);
-    final order = nsga2Order(observed, targetCountry: settings.targetCountry);
-    final ranked = [for (final i in order) observed[i]];
-    final elites = ranked.take(settings.eliteSize).map((f) => f.genome).toList();
-    // Предложение: архив славы во вход EDA — победы, подтверждённые сессиями,
-    // должны тоже формировать распределение новых геномов (чуть слабее элиты).
-    final hofGenomes = hallOfFame.map((f) => f.genome).toList();
+    List<Fitness> ranked(Iterable<Fitness> source) {
+      final list = source.toList();
+      final order = nsga2Order(list, targetCountry: settings.targetCountry);
+      return [for (final i in order) list[i]];
+    }
+
+    final warpRanked = ranked(observed.where((f) => !f.genome.isVerbatim));
+    final privateRanked = ranked(observed.where((f) => f.genome.isVerbatim));
+    final eliteTotal = settings.eliteSize;
+    final privateElites = _privateSlots == 0
+        ? 0
+        : _privateSlots == settings.populationSize
+            ? eliteTotal
+            : (eliteTotal * _privateSlots / settings.populationSize)
+                .round()
+                .clamp(1, eliteTotal - 1);
+    final warpElites = warpRanked
+        .take(eliteTotal - privateElites)
+        .map((f) => f.genome)
+        .toList();
+    final verbatimElites = privateRanked
+        .take(privateElites)
+        .map((f) => f.genome)
+        .cast<GenomeVerbatim>()
+        .toList();
+
+    // Архив славы входит в EDA только WARP-модели. Приватное размножение
+    // работают над тремя безопасными локусами и не знают полной частотной модели.
+    final eda = <String, MapEntry<Genome, double>>{};
+    void feedEda(Genome genome, double weight) {
+      final previous = eda[genome.key];
+      eda[genome.key] = MapEntry(
+        previous?.key ?? genome,
+        (previous?.value ?? 0) + weight,
+      );
+    }
+
+    for (var i = 0; i < warpElites.length; i++) {
+      feedEda(warpElites[i], 1.0 / (1.0 + i));
+    }
+    final archive = hallOfFame;
+    for (var i = 0; i < archive.length; i++) {
+      final f = archive[i];
+      if (f.genome.isVerbatim) continue;
+      final rankWeight = min(1.0, 1.0 / (1.0 + i));
+      final confirmationWeight = 1.0 + 0.25 * min(f.confirmations, 4);
+      feedEda(f.genome, rankWeight * confirmationWeight);
+    }
     final model = AlleleModel.fit(
-      [...elites, ...hofGenomes],
+      [for (final e in eda.values) e.key],
       pools,
-      // Вес по рангу: лучшая особь формирует распределение сильнее;
-      // архив проверенных особей — чуть слабее.
-      weighting: [
-        for (var i = 0; i < elites.length; i++) 1.0 / (1.0 + i),
-        ...List<double>.filled(hofGenomes.length, 0.25),
-      ],
+      weighting: [for (final e in eda.values) e.value],
       countries: settings.countries,
     );
-    final div = diversity(elites);
-    var immigrants =
+    final div = max(
+      diversity(warpElites),
+      diversity(verbatimElites),
+    );
+    final immigrants =
         immigrantCount(settings.populationSize, div, settings.immigrantFraction);
     if (div < 0.12) {
       _note(
@@ -400,55 +635,85 @@ class EvolutionEngine {
         'популяция схлопывается, иммигрантов добавлено ×2',
       );
     }
-    final out = <Genome>[];
+    final privateImmigrants = _privateSlots == 0
+        ? 0
+        : _privateSlots == settings.populationSize
+            ? immigrants
+            : (immigrants * _privateSlots / settings.populationSize).round();
+    final warpTarget = settings.populationSize - _privateSlots;
+    final warpOut = <Genome>[];
+    final privateOut = <GenomeVerbatim>[];
     final seen = <String>{};
-    void add(Genome g) {
-      if (out.length >= settings.populationSize || !seen.add(g.key)) return;
-      out.add(g);
+    void addWarp(Genome g) {
+      if (warpOut.length >= warpTarget || !seen.add(g.key)) return;
+      warpOut.add(g);
     }
 
-    // Стабильная элита: лучший кандидат обязан остаться в выборке — иначе
-    // прогон может потерять найденное из-за одной неудачной кампании.
-    for (final e in elites) {
-      add(e);
+    void addPrivate(GenomeVerbatim g) {
+      if (privateOut.length >= _privateSlots || !seen.add(g.key)) return;
+      privateOut.add(g);
     }
-    final childSlots = settings.populationSize - immigrants;
+
+    for (final e in warpElites) {
+      addWarp(e);
+    }
+    for (final e in verbatimElites) {
+      addPrivate(e);
+    }
+    final warpChildSlots = warpTarget - (immigrants - privateImmigrants);
     var guard = 0;
-    while (out.length < childSlots && guard < 300) {
+    while (warpOut.length < warpChildSlots && guard < 300) {
       guard++;
       final child = settings.useEda
           ? model.sample(rng, pools, countries: settings.countries)
           : uniformCrossover(
-              elites[rng.nextInt(elites.length)],
-              elites[rng.nextInt(elites.length)],
+              warpElites[rng.nextInt(warpElites.length)],
+              warpElites[rng.nextInt(warpElites.length)],
               rng,
             );
-      add(mutate(child, pools, rng,
+      addWarp(mutate(child, pools, rng,
           mutationRate: settings.mutationRate, countries: settings.countries));
     }
     guard = 0;
-    while (out.length < settings.populationSize && guard < 300) {
+    while (privateOut.length < _privateSlots - privateImmigrants && guard < 300) {
       guard++;
-      // Резерв посева первее случайного иммигранта: узел, который УЖЕ
-      // соединялся, ценнее слепой выборки из пула.
-      final g = _reserve.isNotEmpty
-          ? _reserve.removeAt(0)
-          : pools.random(rng, countries: settings.countries);
-      add(g);
+      final parent = verbatimElites.isEmpty
+          ? _privateSeeds
+          : verbatimElites;
+      if (parent.isEmpty) break;
+      final source = _pickPrivateParent(parent, rng);
+      addPrivate(mutateVerbatim(source, pools, rng,
+          mutationRate: settings.mutationRate,
+          countries: settings.countries));
     }
-    // Диверсификационный floor (предложение): пока разнообразие популяции ниже
-    // порога, набираем иммигрантов — без этого элита может всех поглотить, и
-    // прогон похоронит себя через 2–3 поколения бюджета.
     guard = 0;
-    while (out.length < settings.populationSize &&
-        diversity(out) < 0.12 &&
+    while (warpOut.length < warpTarget && guard < 300) {
+      guard++;
+      final g = _takeReserve(false) ??
+          pools.random(rng, countries: settings.countries);
+      addWarp(g);
+    }
+    guard = 0;
+    while (privateOut.length < _privateSlots && guard < 300) {
+      guard++;
+      final g = _takeReserve(true) ?? _randomPrivate(rng, verbatimElites);
+      if (g is! GenomeVerbatim) break;
+      addPrivate(g);
+    }
+    guard = 0;
+    while (warpOut.length + privateOut.length < settings.populationSize &&
         guard < settings.populationSize) {
       guard++;
-      final before = out.length;
-      add(pools.random(rng, countries: settings.countries));
-      if (out.length == before) break;
+      final before = warpOut.length + privateOut.length;
+      if (warpOut.length < warpTarget) {
+        addWarp(pools.random(rng, countries: settings.countries));
+      } else {
+        final g = _randomPrivate(rng, verbatimElites);
+        if (g != null) addPrivate(g);
+      }
+      if (warpOut.length + privateOut.length == before) break;
     }
-    return out;
+    return [...warpOut, ...privateOut];
   }
 
   /// Долгоживущий фитнес = накопленные наблюдения (медиана RTT и голоса стран
@@ -472,15 +737,22 @@ class EvolutionEngine {
   /// [_reserve] и входит в поиск иммигрантом в следующих поколениях — то есть
   /// каждый конфиг пользователя всё равно бывает оценён, но по расписанию.
   List<Genome> _fill(List<Genome> seed, Random rng) {
-    final out = <Genome>[];
+    final warpOut = <Genome>[];
+    final privateOut = <GenomeVerbatim>[];
     final seen = <String>{};
     for (final g in seed) {
       // Адрес — единственное, без чего узел не собирается вовсе (ни WG, ни
       // MASQUE не имеют «глухого» адреса-умолчения).
       if (g.endpoint.isEmpty) continue;
       if (!seen.add(g.key)) continue;
-      if (out.length < settings.populationSize) {
-        out.add(g);
+      if (g.isVerbatim) {
+        if (privateOut.length < _privateSlots) {
+          privateOut.add(g as GenomeVerbatim);
+        } else {
+          _reserve.add(g);
+        }
+      } else if (warpOut.length < settings.populationSize - _privateSlots) {
+        warpOut.add(g);
       } else {
         _reserve.add(g);
       }
@@ -492,12 +764,77 @@ class EvolutionEngine {
       );
     }
     var guard = 0;
-    while (out.length < settings.populationSize && guard < 300) {
+    while (warpOut.length < settings.populationSize - _privateSlots &&
+        guard < 300) {
       guard++;
       final g = pools.random(rng, countries: settings.countries);
-      if (seen.add(g.key)) out.add(g);
+      if (seen.add(g.key)) warpOut.add(g);
     }
-    return out;
+    guard = 0;
+    while (privateOut.length < _privateSlots && guard < 300) {
+      guard++;
+      final g = _randomPrivate(rng, const []);
+      if (g == null || !seen.add(g.key)) continue;
+      privateOut.add(g);
+    }
+    return [...warpOut, ...privateOut];
+  }
+
+  int _privateTarget(List<Genome> seeds) {
+    final count = seeds.where((g) => g.isVerbatim).length;
+    if (count == 0 || seeds.isEmpty) return 0;
+    if (count == seeds.length) return settings.populationSize;
+    return (settings.populationSize * count / seeds.length)
+        .round()
+        .clamp(1, settings.populationSize - 1);
+  }
+
+  GenomeVerbatim? _randomPrivate(
+    Random rng,
+    List<GenomeVerbatim> preferred,
+  ) {
+    final parents = preferred.isNotEmpty
+        ? preferred
+        : (_privateSeeds.isNotEmpty ? _privateSeeds : const <GenomeVerbatim>[]);
+    if (parents.isEmpty) return null;
+    return mutateVerbatim(
+      _pickPrivateParent(parents, rng),
+      pools,
+      rng,
+      mutationRate: 1,
+      countries: settings.countries,
+    );
+  }
+
+  GenomeVerbatim _pickPrivateParent(
+    List<GenomeVerbatim> parents,
+    Random rng,
+  ) {
+    if (parents.length == 1) return parents.first;
+    final weights = <int>[
+      for (final parent in parents)
+        1 + min(_records[parent.key]?.confirmations ?? 0, 8),
+    ];
+    final total = weights.fold<int>(0, (sum, weight) => sum + weight);
+    var ticket = rng.nextInt(total);
+    for (var i = 0; i < parents.length; i++) {
+      ticket -= weights[i];
+      if (ticket < 0) return parents[i];
+    }
+    return parents.last;
+  }
+
+  Genome? _takeReserve(bool private) {
+    final i = _reserve.indexWhere((g) => g.isVerbatim == private);
+    if (i < 0) return null;
+    return _reserve.removeAt(i);
+  }
+
+  void _accountObservation(Observation observation) {
+    // Следующая проба не должна стартовать, пока её цена ещё не учтена.
+    _requestsUsed += observation.requests;
+    _observedVerdicts++;
+    if (observation.requests > 0) _paidVerdicts++;
   }
 
   List<Genome> _dedupe(List<Genome> pop) {

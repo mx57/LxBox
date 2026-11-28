@@ -23,7 +23,7 @@ import '../services/warp/scan/endpoint_scanner.dart';
 import '../services/warp/scan/scan_log.dart';
 import '../services/warp/scan/scan_models.dart';
 import '../services/warp/scan/scan_pool.dart';
-import '../services/ui_helpers.dart';
+import '../widgets/ui_helpers.dart';
 import '../widgets/app_bottom_sheet.dart';
 import '../widgets/safe_bottom.dart';
 

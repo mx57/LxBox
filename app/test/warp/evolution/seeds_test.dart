@@ -7,6 +7,7 @@ import 'package:lxbox/services/warp/awg_profile.dart';
 import 'package:lxbox/services/warp/masque_account.dart';
 import 'package:lxbox/services/warp/scan/scan_models.dart';
 import 'package:lxbox/services/warp/scan/scan_node_builder.dart';
+import 'package:lxbox/services/warp/scan/scan_pool.dart';
 import 'package:lxbox/services/warp/warp_account.dart';
 
 import '../../parser/engine_test_setup.dart';
@@ -100,14 +101,55 @@ void main() {
       expect(g.sni, 'yandex.ru');
     });
 
+    test('AWG3 ranged keepalive survives seeding and body patching', () {
+      final node = WireguardSpec(
+        id: 'wg-ranged',
+        tag: 'wg-ranged',
+        label: 'ranged',
+        server: '162.159.192.7',
+        port: 2408,
+        rawSource: '',
+        privateKey: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaA=',
+        localAddresses: const ['172.16.0.2/32'],
+        peers: [
+          WireguardPeer(
+            publicKey: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbA=',
+            endpointHost: '162.159.192.7',
+            endpointPort: 2408,
+            persistentKeepalive: '25-35',
+          ),
+        ],
+        awg: const Awg({
+          'ip': 'quic',
+          'jc': 4,
+          'jmin': 40,
+          'jmax': 70,
+          'id': 'yandex.ru',
+          'ib': 'chrome',
+        }),
+      );
+      final genome = genomeOfNode(node)!;
+      expect(genome.keepalive, '25-35');
+      final body = node.emit(TemplateVars.empty).map;
+      final patched = genome.applyTo(body);
+      final peer = (patched['peers'] as List).first as Map<String, dynamic>;
+      expect(peer['persistent_keepalive_interval'], '25-35');
+    });
+
     test('warpCps узел распознаётся по CPS-полям, а не по одним I2..I5', () {
       final cps = genomeOfNode(awgNode(profile: AwgProfile.warpCps))!;
       expect(cps.awgProfile, AwgProfile.warpCps);
       expect(genomeOfNode(awgNode())!.awgProfile, AwgProfile.warp15);
-      final set = seedsFromNodes([
-        awgNode(),
-        awgNode(profile: AwgProfile.warpCps),
-      ]);
+      final set = seedsFromNodes(
+        [awgNode(), awgNode(profile: AwgProfile.warpCps)],
+        pool: ScanPool.fromFullJson({
+          'wireguard': {
+            'v4_cidr': ['162.159.192.0/24'],
+            'ports': [2408],
+            'endpoints_preset': ['engage.cloudflareclient.com:2408'],
+          },
+        })!,
+      );
       expect(set.genomes, hasLength(2), reason: 'профиль входит в identity');
     });
 
@@ -168,7 +210,72 @@ void main() {
   });
 
   group('seedsFromNodes', () {
-    test('считает看过е узлы и не дублирует одинаковые геномы', () {
+    ScanPool warpPool() => ScanPool.fromFullJson({
+          'wireguard': {
+            'v4_cidr': ['162.159.192.0/24'],
+            'ports': [2408],
+            'endpoints_preset': ['engage.cloudflareclient.com:2408'],
+          },
+        })!;
+
+    test('приватный WG/AWG становится дословным геномом, не WARP', () {
+      final set = seedsFromNodes(
+        [awgNode(ip: '203.0.113.5'), awgNode()],
+        pool: warpPool(),
+      );
+      expect(set.total, 2);
+      expect(set.genomes, hasLength(2));
+      expect(set.warpCount, 1);
+      expect(set.privateCount, 1);
+      expect(set.skipped, isEmpty);
+      final own = set.genomes.singleWhere((g) => g.isVerbatim);
+      expect(own.endpoint, '203.0.113.5');
+      expect(own.toJson()['mode'], 'verbatim');
+      expect(own.toJson(), isNot(contains('private_key')));
+    });
+
+    test('WARP preset и MASQUE проходят фильтр', () {
+      final set = seedsFromNodes(
+        [
+          awgNode(ip: 'engage.cloudflareclient.com'),
+          masqueNode(ip: '203.0.113.9'),
+        ],
+        pool: warpPool(),
+      );
+      expect(set.genomes, hasLength(2));
+      expect(set.skipped, isEmpty);
+    });
+
+    test('недоступный пул сохраняет WG/AWG как дословный геном', () {
+      final set = seedsFromNodes([awgNode(ip: '203.0.113.5')]);
+      expect(set.genomes, hasLength(1));
+      expect(set.genomes.single.isVerbatim, isTrue);
+      expect(set.skipped, isEmpty);
+    });
+
+    test('загруженный MASQUE-only пул не считает WG адреса WARP', () {
+      final pool = ScanPool.fromFullJson({
+        'masque': {
+          'v4_cidr': ['162.159.198.0/24'],
+          'ports_h3': [443],
+        },
+      })!;
+      final set = seedsFromNodes([awgNode()], pool: pool);
+      expect(set.genomes, hasLength(1));
+      expect(set.privateCount, 1);
+      expect(set.skipped, isEmpty);
+    });
+
+    test('узел с чужим detour не становится прямым семенем', () {
+      final body = awgNode(ip: '203.0.113.5').emit(TemplateVars.empty).map;
+      final node = awgNode(ip: '203.0.113.5')
+        ..patchedJson = (body..['detour'] = 'foreign-exit');
+      final set = seedsFromNodes([node], pool: warpPool());
+      expect(set.genomes, isEmpty);
+      expect(set.skipped[SeedSkipReason.foreignDetour], 1);
+    });
+
+    test('считает все узлы и не дублирует одинаковые геномы', () {
       final set = seedsFromNodes([awgNode(), awgNode(), masqueNode()]);
       expect(set.total, 3);
       expect(set.genomes, hasLength(2));

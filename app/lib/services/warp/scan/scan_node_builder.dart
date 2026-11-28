@@ -61,7 +61,6 @@ class ScanNodeBuilder {
     // оператора закрывается и узел деградирует до `err` (гейт `> 0` внутри).
     final spec = parseWireguardIni(
       tuned.toWireguardConf(
-        includeReserved: false,
         persistentKeepalive: wgKeepalive,
         profile: p?.profile ?? AwgProfile.warp15,
       ),

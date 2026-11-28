@@ -5,15 +5,15 @@
 // эмитированного тела (тот же `emit`, что уходит в боевой конфиг), и из тела
 // считываются значения локусов генома.
 //
-// Что НЕ попадает в посев, и почему это надо показать, а не промолчать:
-// эволюция мутирует тела WARP-узлов (AWG/MASQUE) — только они собираются через
-// [ScanNodeBuilder] с аккаунтами WARP. Подписные протоколы (vless/trojan/…)
-// эволюции недоступны: у движка нет их билдера, и «смутить» их было бы
-// подменой смысла. Поэтому пропущенные считаются и выводятся на экран.
+// WARP/MASQUE-узлы мутируются через [ScanNodeBuilder] с аккаунтами WARP.
+// Приватные WG/AWG оцениваются дословно, без подмены кредов и AWG-параметров.
+// Подписные протоколы (vless/trojan/…) эволюции недоступны: у движка нет их
+// билдера, и «смутить» их было бы подменой смысла.
 
 import '../../models/node_spec.dart' show NodeSpec;
 import '../../models/template_vars.dart' show TemplateVars;
 import '../warp/awg_profile.dart';
+import '../warp/scan/scan_pool.dart';
 import 'genome.dart';
 
 /// Причина, по которой узел не стал геномом. Коды, а не строки: перевод — дело
@@ -30,6 +30,9 @@ enum SeedSkipReason {
 
   /// `emit` бросил — узел не разбирается.
   broken,
+
+  /// Узел зависит от чужого detour: без его конфига отдельная проба неверна.
+  foreignDetour,
 }
 
 /// Результат посева.
@@ -46,6 +49,9 @@ class SeedSet {
 
   int get skippedCount => skipped.values.fold(0, (a, b) => a + b);
 
+  int get warpCount => genomes.where((g) => !g.isVerbatim).length;
+  int get privateCount => genomes.where((g) => g.isVerbatim).length;
+
   bool get isEmpty => genomes.isEmpty;
 
   static SeedSet get empty =>
@@ -54,8 +60,10 @@ class SeedSet {
 
 /// Собирает посев из списка узлов (экран передаёт `entry.list.nodes` по всем
 /// источникам). Дубликаты снимаются по [Genome.key] — два одинаковых узла дали
-/// бы два одинаковых генома и удвоили бы цену пробы.
-SeedSet seedsFromNodes(Iterable<NodeSpec> nodes) {
+/// бы два одинаковых генома и удвоили бы цену пробы. WG/AWG вне WARP-пула
+/// становятся дословными приватными геномами; без пула безопаснее сохранить
+/// исходное тело, чем пересобрать узел с WARP-кредами.
+SeedSet seedsFromNodes(Iterable<NodeSpec> nodes, {ScanPool? pool}) {
   final genomes = <Genome>[];
   final seen = <String>{};
   final skipped = <SeedSkipReason, int>{};
@@ -66,11 +74,13 @@ SeedSet seedsFromNodes(Iterable<NodeSpec> nodes) {
       skipped[SeedSkipReason.group] = (skipped[SeedSkipReason.group] ?? 0) + 1;
       continue;
     }
-    final g = genomeOfNode(n);
+    final g = genomeOfNode(n, pool: pool, allowVerbatim: true);
     if (g == null) {
-      final why = n.protocol == 'masque' || n.protocol == 'wireguard'
-          ? SeedSkipReason.noAddress
-          : SeedSkipReason.notWarp;
+      final why = _hasDetour(n)
+          ? SeedSkipReason.foreignDetour
+          : (n.protocol == 'masque' || n.protocol == 'wireguard'
+              ? SeedSkipReason.noAddress
+              : SeedSkipReason.notWarp);
       skipped[why] = (skipped[why] ?? 0) + 1;
       continue;
     }
@@ -84,9 +94,25 @@ SeedSet seedsFromNodes(Iterable<NodeSpec> nodes) {
 /// Тело берётся из `emit`, а не из типизированной модели узла: у AWG-обфускации
 /// и MASQUE-параметров разные носители (корень endpoint'а / `tls{}` outbound'а),
 /// и читать их по одному пути дешевле, чем знать про оба.
-Genome? genomeOfNode(NodeSpec node) {
+Genome? genomeOfNode(
+  NodeSpec node, {
+  ScanPool? pool,
+  bool allowVerbatim = false,
+}) {
   try {
     final body = node.emit(TemplateVars.empty).map;
+    final detour = body['detour'];
+    if (allowVerbatim && detour is String && detour.trim().isNotEmpty) {
+      return null;
+    }
+    if (body['type'] == 'wireguard' && allowVerbatim) {
+      final peers = (body['peers'] as List?)?.cast<Map<String, dynamic>>() ??
+          const <Map<String, dynamic>>[];
+      final address = peers.isEmpty ? '' : '${peers.first['address'] ?? ''}';
+      if (pool == null || !pool.isWarpWgHost(address)) {
+        return GenomeVerbatim.fromBody(node.tag, body);
+      }
+    }
     return switch (body['type']) {
       'masque' => _fromMasque(body),
       'wireguard' => _fromWireguard(body),
@@ -94,6 +120,18 @@ Genome? genomeOfNode(NodeSpec node) {
     };
   } catch (_) {
     return null;
+  }
+}
+
+bool _hasDetour(NodeSpec node) {
+  if (node.chained != null) return true;
+  final detour = node.patchedJson?['detour'];
+  if (detour is String && detour.trim().isNotEmpty) return true;
+  try {
+    final detour = node.emit(TemplateVars.empty).map['detour'];
+    return detour is String && detour.trim().isNotEmpty;
+  } catch (_) {
+    return false;
   }
 }
 
@@ -152,8 +190,10 @@ Genome? _fromWireguard(Map<String, dynamic> body) {
     jc: (body['jc'] as num?)?.toInt() ?? 4,
     jitterMin: (body['jmin'] as num?)?.toInt() ?? 40,
     jitterMax: (body['jmax'] as num?)?.toInt() ?? 70,
-    keepalive:
-        (peers.first['persistent_keepalive_interval'] as num?)?.toInt() ?? 0,
+    keepalive: Genome.normalizeKeepalive(
+      peers.first['persistent_keepalive_interval'],
+      allowRange: true,
+    ),
     mtu: (body['mtu'] as num?)?.toInt() ?? 0,
   );
 }

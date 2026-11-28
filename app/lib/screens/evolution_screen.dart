@@ -12,9 +12,9 @@
 //   • кандидатов с одной пробой нельзя сравнивать с кандидатом с шестью — отсюда
 //     колонка «Probes» и shading ненадёжных значений.
 //
-// Ничего не сохраняется без нажатия: прогон пишет только в память экрана и в
-// журнал. Папку с победителями создаёт явная кнопка (см. [SubscriptionController]
-// .kEvolutionFolderName).
+// Папку с победителями создаёт явная кнопка (см. [SubscriptionController]
+// .kEvolutionFolderName). Безопасный архив подтверждений сохраняется отдельно
+// в `evo_hall`; тела узлов и их сетевые метаданные туда не попадают.
 //
 // Живые обновляются БЕЗ setState на каждое наблюдение (их сотни за кампанию):
 // данные пишутся в поля, а перерисовку даёт тикер 250 мс — тот же приём, что у
@@ -32,15 +32,19 @@ import '../controllers/subscription_controller.dart';
 import '../models/dns_ref.dart';
 import '../models/node_spec.dart';
 import '../services/evolution/engine.dart';
+import '../services/evolution/export_check.dart';
 import '../services/evolution/genome.dart';
+import '../services/evolution/hall_of_fame.dart';
 import '../services/evolution/objectives.dart';
 import '../services/evolution/pools.dart';
 import '../services/evolution/probe_evaluator.dart';
+import '../services/evolution/run_report.dart';
 import '../services/evolution/seeds.dart';
 import '../services/evolution/settings.dart';
+import '../services/format_utils.dart';
 import '../services/l10n/locale_controller.dart';
 import '../services/settings_storage.dart';
-import '../services/ui_helpers.dart';
+import '../widgets/ui_helpers.dart';
 import '../services/usage_region.dart';
 import '../services/warp/awg_profile.dart';
 import '../services/warp/scan/endpoint_scanner.dart' show countryName;
@@ -83,12 +87,16 @@ class _EvolutionScreenState extends State<EvolutionScreen>
   bool _running = false;
   bool _paused = false;
   bool _preparing = false;
+  bool _exporting = false;
   int _generation = 0;
   int _requestsUsed = 0;
   List<GenerationSummary> _stats = const [];
   List<EvoRecord> _records = const [];
   List<Fitness> _hall = const [];
+  late EvolutionHall _archive = EvolutionHall();
+  List<EvolutionHallRecord> _restored = const [];
   EvolutionOutcome? _outcome;
+  EvolutionRunReport? _report;
 
   /// Фитнес ТЕКУЩЕГО поколения (ключ — [Genome.key]). Сбрасывается на первом
   /// наблюдении новой кампании — см. [_maybeRollover].
@@ -126,14 +134,20 @@ class _EvolutionScreenState extends State<EvolutionScreen>
   }
 
   Future<void> _loadContext() async {
-    _seeds = seedsFromNodes(widget.nodes);
     EvolutionSettings loaded;
+    EvolutionHall archive;
     ScanPool? pool;
     List<DnsServerRef> dns = const [];
     try {
       loaded = await EvolutionSettings.load();
     } catch (_) {
       loaded = const EvolutionSettings();
+    }
+    try {
+      archive = await EvolutionHall.load();
+    } catch (_) {
+      archive = EvolutionHall();
+      _log.w('evo', 'hall of fame unavailable');
     }
     try {
       final raw = await rootBundle.loadString('assets/warp_endpoints.json');
@@ -150,11 +164,21 @@ class _EvolutionScreenState extends State<EvolutionScreen>
     } catch (e) {
       _log.w('evo', 'dns settings unavailable: $e');
     }
+    final seeds = seedsFromNodes(widget.nodes, pool: pool);
     if (!mounted) return;
     setState(() {
       _settings = loaded;
+      _archive = archive;
       _assetPool = pool;
       _dnsRefs = dns;
+      _seeds = seeds;
+    });
+    if (!mounted) return;
+    final restored = _restoreFor(archive, seeds, loaded);
+    setState(() {
+      _restored = restored;
+      _records = _recordsOf(restored);
+      _hall = _confirmedOf(restored, loaded);
     });
     // Семена могли прийти после нажатия Start (рейс: экран открылся, пока
     // `_loadContext` ещё вернёт) — тогда ошибка «нет семян» оставлена
@@ -162,6 +186,64 @@ class _EvolutionScreenState extends State<EvolutionScreen>
     if (_seeds.genomes.isNotEmpty && _error != null) {
       setState(() => _error = null);
     }
+  }
+
+  List<EvolutionHallRecord> _restoreFor(
+    EvolutionHall archive,
+    SeedSet seeds,
+    EvolutionSettings settings,
+  ) {
+    final restored = archive.restore(
+      seeds.genomes,
+      _basePools(),
+      countries: settings.countries,
+    );
+    return [
+      for (final record in restored)
+        if ((settings.transports.isEmpty ||
+                settings.transports.contains(record.genome.transport)) &&
+            (record.genome.isVerbatim ||
+                settings.awgProfiles.isEmpty ||
+                settings.awgProfiles.contains(record.genome.awgProfile)))
+          record,
+    ];
+  }
+
+  List<Fitness> _confirmedOf(
+    Iterable<EvolutionHallRecord> records,
+    EvolutionSettings settings,
+  ) =>
+      [
+        for (final record in records)
+          if (record.confirmations >= settings.confirmationsNeeded)
+            record.fitness,
+      ];
+
+  List<EvoRecord> _recordsOf(Iterable<EvolutionHallRecord> records) => [
+        for (final record in records)
+          EvoRecord(record.genome, record.fitness)
+            ..confirmations = record.confirmations
+            ..lastConfirmedGeneration = -1
+            ..bestRung = record.bestRung,
+      ];
+
+  Future<EvolutionHall> _persistArchive(EvolutionEngine engine) async {
+    final next = _archive.mergeRecords([
+      for (final record in engine.records)
+        EvolutionHallRecord(
+          genome: record.genome,
+          fitness: record.lifetime,
+          confirmations: record.confirmations,
+          bestRung: record.bestRung,
+        ),
+    ]);
+    _archive = next;
+    try {
+      await next.save();
+    } catch (_) {
+      _log.w('evo', 'hall of fame persistence failed');
+    }
+    return next;
   }
 
   // ───────────────────────── пулы мутаций ─────────────────────────
@@ -201,12 +283,18 @@ class _EvolutionScreenState extends State<EvolutionScreen>
   // ───────────────────────── прогон ─────────────────────────
 
   Future<void> _start() async {
-    if (_running || _preparing) return;
-    if (_seeds.genomes.isEmpty) {
+    if (_running || _preparing || _exporting) return;
+    if (_seeds.genomes.isEmpty && _restored.isEmpty) {
       setState(() => _error = getLocalText.s(
-          "There are no usable configs to evolve — generate or import WARP nodes first"));
+          "There are no usable configs to evolve — generate or import WARP or WireGuard/AmneziaWG nodes first"));
       return;
     }
+    final restored = _restoreFor(_archive, _seeds, _settings);
+    final runId = EvolutionRunReport.newRunId();
+    final candidateSalt = EvolutionRunReport.newCandidateSalt();
+    final startedAt = DateTime.now().toUtc();
+    final settings = _settings;
+    final seeds = _seeds;
     _ticker?.cancel();
     setState(() {
       _running = true;
@@ -214,27 +302,32 @@ class _EvolutionScreenState extends State<EvolutionScreen>
       _preparing = true;
       _error = null;
       _outcome = null;
+      _report = null;
       _stats = const [];
-      _hall = const [];
+      _restored = restored;
+      _records = _recordsOf(restored);
+      _hall = _confirmedOf(restored, _settings);
       _generation = 0;
       _requestsUsed = 0;
       _live.clear();
       _liveGeneration = 0;
-      _records = const [];
       _statusKey = 'preparing';
     });
     _log.clear();
     _log.i('evo',
-        'campaign start: seeds=${_seeds.genomes.length} pop=${_settings.populationSize} '
-        'gens=${_settings.maxGenerations} budget=${_settings.maxRequests} '
-        'rungs=${_settings.rungAttempts.join(",")} eda=${_settings.useEda} '
-        'seed=${_settings.seed}');
+        'campaign start: seeds=${_seeds.genomes.length} '
+        'warp=${_seeds.warpCount} private=${_seeds.privateCount} '
+        'pop=${_settings.populationSize} gens=${_settings.maxGenerations} '
+        'budget=${_settings.maxRequests} rungs=${_settings.rungAttempts.join(",")} '
+        'parallel=${_settings.parallelProbes} '
+        'eda=${_settings.useEda} seed=${_settings.seed}');
 
     final evaluator = _evaluator ??= ProbeGenomeEvaluator(
       log: _log,
       pool: _assetPool,
       wgKeepalive: _assetPool?.wgKeepalive ?? 0,
       timeout: _settings.requestTimeout,
+      parallelProbes: _settings.parallelProbes,
     );
     final engine = EvolutionEngine(
       evaluator: evaluator,
@@ -243,6 +336,7 @@ class _EvolutionScreenState extends State<EvolutionScreen>
       onGeneration: _onGeneration,
       onObservation: _onObservation,
       onNote: _onNote,
+      restored: restored,
     );
     _engine = engine;
     _startTicker();
@@ -258,8 +352,27 @@ class _EvolutionScreenState extends State<EvolutionScreen>
         requestsUsed: engine.requestsUsed,
         generations: engine.stats.length,
         error: '$e',
+        cancelled: engine.cancelled,
       );
     }
+    final archive = await _persistArchive(engine);
+    _restored = _restoreFor(archive, _seeds, _settings);
+    final report = EvolutionRunReport.fromRun(
+      runId: runId,
+      candidateSalt: candidateSalt,
+      startedAt: startedAt,
+      finishedAt: DateTime.now().toUtc(),
+      settings: settings,
+      seedCount: seeds.genomes.length,
+      warpSeedCount: seeds.warpCount,
+      privateSeedCount: seeds.privateCount,
+      outcome: outcome,
+      records: engine.records,
+      observedVerdicts: engine.observedVerdicts,
+      paidVerdicts: engine.paidVerdicts,
+      activeTime: engine.activeTime,
+      coreVersion: _evaluator?.coreVersion ?? '',
+    );
     if (!mounted) return;
     _ticker?.cancel();
     setState(() {
@@ -267,6 +380,7 @@ class _EvolutionScreenState extends State<EvolutionScreen>
       _preparing = false;
       _paused = false;
       _outcome = outcome;
+      _report = report;
       _stats = outcome.stats;
       _hall = outcome.hallOfFame;
       _records = engine.records;
@@ -300,6 +414,15 @@ class _EvolutionScreenState extends State<EvolutionScreen>
   /// итог прогона известен только после `run()`.
   int get _spent =>
       _running ? (_engine?.requestsUsed ?? _requestsUsed) : _requestsUsed;
+
+  EvolutionForecast get _forecast => EvolutionForecast.estimate(
+        settings: _settings,
+        requestsUsed: _spent,
+        observedVerdicts: _engine?.observedVerdicts ?? 0,
+        paidVerdicts: _engine?.paidVerdicts ?? 0,
+        activeTime: _engine?.activeTime ?? Duration.zero,
+        worstCaseRequestsPerVerdict: kGeoUrls.length,
+      );
 
   void _onObservation(Genome g, Fitness f, int rung) {
     // Первая проба новой кампании — живая таблица начинается заново: движок
@@ -337,39 +460,64 @@ class _EvolutionScreenState extends State<EvolutionScreen>
 
   void _stop() {
     _engine?.cancel();
+    _evaluator?.stop();
     setState(() => _statusKey = 'stopping');
   }
 
   Future<void> _saveSelected() async {
     final evaluator = _evaluator;
-    if (evaluator == null || _hall.isEmpty) return;
-    final bodies = <String>[];
-    final missing = <String>[];
-    for (final f in _hall) {
-      if (!_checked.contains(f.genome.key)) continue;
-      final body = evaluator.exportFor(f.genome);
-      if (body == null) {
-        missing.add(f.genome.shortLabel);
-      } else {
-        bodies.add(body);
-      }
-    }
-    if (bodies.isEmpty) {
-      showSnack(getLocalText.s("Nothing to save — these configs could not be rebuilt"));
+    if (evaluator == null || _hall.isEmpty || _exporting) return;
+    final selected = [
+      for (final f in _hall)
+        if (_checked.contains(f.genome.key)) f,
+    ];
+    if (selected.isEmpty) return;
+    setState(() {
+      _exporting = true;
+      _statusKey = 'verifying';
+    });
+    final result = await revalidateAndExport(
+      selected,
+      evaluator: evaluator,
+      export: evaluator.exportFor,
+      settings: _settings,
+    );
+    if (!mounted) return;
+    if (result.bodies.isEmpty) {
+      setState(() {
+        _exporting = false;
+        _statusKey = 'finished';
+      });
+      showSnack(result.error?.isNotEmpty == true
+          ? result.error!
+          : getLocalText.s("No selected config passed the fresh check"));
       return;
     }
-    await widget.subController.addEvolutionFolder(bodies);
+    try {
+      await widget.subController.addEvolutionFolder(result.bodies);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _exporting = false;
+        _statusKey = 'finished';
+      });
+      showSnack('$e');
+      return;
+    }
     if (!mounted) return;
-    setState(() {});
+    setState(() {
+      _exporting = false;
+      _statusKey = 'finished';
+    });
     showSnack(getLocalText.s(
       "Saved %1\$s configs to folder %2\$s",
-      '${bodies.length}',
+      '${result.bodies.length}',
       SubscriptionController.kEvolutionFolderName,
     ));
-    if (missing.isNotEmpty) {
+    if (result.failed.isNotEmpty) {
       showSnack(getLocalText.s(
         "%1\$s configs could not be rebuilt and were skipped",
-        '${missing.length}',
+        '${result.failed.length}',
       ));
     }
   }
@@ -385,6 +533,18 @@ class _EvolutionScreenState extends State<EvolutionScreen>
     try {
       await SharePlus.instance.share(
         ShareParams(text: _log.text, subject: 'LxBox evolution log'),
+      );
+    } catch (e) {
+      showSnack(getLocalText.s('Share failed: %s', '$e'));
+    }
+  }
+
+  Future<void> _shareReport() async {
+    final report = _report;
+    if (report == null) return;
+    try {
+      await SharePlus.instance.share(
+        ShareParams(text: report.toJsonText(), subject: 'LxBox evolution report'),
       );
     } catch (e) {
       showSnack(getLocalText.s('Share failed: %s', '$e'));
@@ -493,13 +653,36 @@ class _EvolutionScreenState extends State<EvolutionScreen>
     });
   }
 
-  void _openCandidate(Fitness f) {
-    final exported = _running ? null : _evaluator?.exportFor(f.genome);
+  Future<void> _openCandidate(Fitness f) async {
+    final evaluator = _evaluator;
+    if (_running || evaluator == null || _exporting) return;
+    setState(() {
+      _exporting = true;
+      _statusKey = 'verifying';
+    });
+    final result = await revalidateAndExport(
+      [f],
+      evaluator: evaluator,
+      export: evaluator.exportFor,
+      settings: _settings,
+    );
+    if (!mounted) return;
+    setState(() {
+      _exporting = false;
+      _statusKey = 'finished';
+    });
+    final exported = result.bodies.firstOrNull;
+    if (exported == null) {
+      showSnack(result.error?.isNotEmpty == true
+          ? result.error!
+          : getLocalText.s("Config did not pass the fresh check"));
+      return;
+    }
     showAppBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       builder: (ctx) => _CandidateSheet(
-        fitness: f,
+        fitness: result.verified.first,
         settings: _settings,
         body: exported,
         records: _records,
@@ -517,6 +700,11 @@ class _EvolutionScreenState extends State<EvolutionScreen>
         title: Text(getLocalText.s("Config evolution")),
         actions: [
           IconButton(
+            tooltip: getLocalText.s("Share run report"),
+            onPressed: _report == null ? null : _shareReport,
+            icon: const Icon(Icons.ios_share),
+          ),
+          IconButton(
             tooltip: getLocalText.s("Evolution log"),
             onPressed: _openLog,
             icon: Badge(
@@ -527,7 +715,7 @@ class _EvolutionScreenState extends State<EvolutionScreen>
           ),
           IconButton(
             tooltip: getLocalText.s('Settings'),
-            onPressed: _running ? null : _openSettings,
+            onPressed: _running || _exporting ? null : _openSettings,
             icon: const Icon(Icons.tune),
           ),
         ],
@@ -594,7 +782,7 @@ class _EvolutionScreenState extends State<EvolutionScreen>
           SizedBox(
             width: 14,
             height: 14,
-            child: _running && !_paused
+            child: (_running || _exporting) && !_paused
                 ? CircularProgressIndicator(strokeWidth: 2, color: cs.primary)
                 : Icon(_statusKey == 'finished'
                     ? Icons.verified_outlined
@@ -603,7 +791,9 @@ class _EvolutionScreenState extends State<EvolutionScreen>
           const SizedBox(width: 8),
           Expanded(
             child: Text(
-              getLocalText.s(_statusLabel),
+              _statusKey == 'verifying'
+                  ? getLocalText.s("Rechecking selected configs…")
+                  : getLocalText.s(_statusLabel),
               style: TextStyle(
                 color: cs.onSurfaceVariant,
                 fontSize: 12,
@@ -739,9 +929,17 @@ class _EvolutionScreenState extends State<EvolutionScreen>
   }
 
   Widget _budgetBar(ColorScheme cs) {
-    final est = estimateRequests(_settings);
+    final forecast = _forecast;
+    final liveForecast = (_running || _outcome != null) &&
+        (_engine?.observedVerdicts ?? 0) > 0;
+    final est = liveForecast
+        ? forecast.projectedRequests
+        : estimateRequests(
+            _settings,
+            requestsPerVerdict: kGeoUrls.length,
+          );
     final spent = (_spent / _settings.maxRequests).clamp(0.0, 1.0);
-    final over = est > _settings.maxRequests;
+    final over = liveForecast ? forecast.budgetLimited : est > _settings.maxRequests;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -770,6 +968,32 @@ class _EvolutionScreenState extends State<EvolutionScreen>
             color: over ? cs.tertiary : cs.onSurfaceVariant,
           ),
         ),
+        if (liveForecast) ...[
+          if (forecast.paidVerdicts > 0)
+            Text(
+              getLocalText.s(
+                "Current rate: %1\$s requests per verdict",
+                forecast.requestsPerVerdict.toStringAsFixed(1),
+              ),
+              style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
+            ),
+          Text(
+            getLocalText.s(
+              "Budget covers about %1\$s of %2\$s generations at this rate",
+              '${forecast.generationsWithinBudget}',
+              '${_settings.maxGenerations}',
+            ),
+            style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
+          ),
+          if (forecast.eta != null)
+            Text(
+              getLocalText.s(
+                "Estimated time remaining: %1\$s",
+                formatDuration(forecast.eta!),
+              ),
+              style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
+            ),
+        ],
       ],
     );
   }
@@ -822,7 +1046,7 @@ class _EvolutionScreenState extends State<EvolutionScreen>
     final s = _seeds;
     final skipped = [
       for (final e in s.skipped.entries)
-        '${getLocalText.s(_skipLabel(e.key))} ${e.value}',
+        '${_skipLabel(e.key)} ${e.value}',
     ].join(' · ');
     return Container(
       padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
@@ -849,6 +1073,11 @@ class _EvolutionScreenState extends State<EvolutionScreen>
               style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
             ),
           ],
+          Text(
+            '${getLocalText.s("WARP genomes")}: ${s.warpCount} · '
+            '${getLocalText.s("Private WG/AWG")}: ${s.privateCount}',
+            style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
+          ),
           if (s.genomes.isEmpty && s.total > 0) ...[
             const SizedBox(height: 4),
             Text(
@@ -884,7 +1113,7 @@ class _EvolutionScreenState extends State<EvolutionScreen>
               ),
             ],
           ),
-          if (_endpointCount == 0) ...[
+          if (s.warpCount > 0 && _endpointCount == 0) ...[
             const SizedBox(height: 6),
             Text(
               getLocalText.s(
@@ -898,10 +1127,11 @@ class _EvolutionScreenState extends State<EvolutionScreen>
   }
 
   String _skipLabel(SeedSkipReason r) => switch (r) {
-        SeedSkipReason.notWarp => "Not WARP",
-        SeedSkipReason.group => "Groups",
-        SeedSkipReason.noAddress => "No address",
-        SeedSkipReason.broken => "Unparsable",
+        SeedSkipReason.notWarp => getLocalText.s("Not WARP"),
+        SeedSkipReason.group => getLocalText.s("Groups"),
+        SeedSkipReason.noAddress => getLocalText.s("No address"),
+        SeedSkipReason.broken => getLocalText.s("Unparsable"),
+        SeedSkipReason.foreignDetour => getLocalText.s("Foreign detour"),
       };
 
   Widget _honestyNote(ColorScheme cs) => Column(
@@ -1112,7 +1342,9 @@ class _EvolutionScreenState extends State<EvolutionScreen>
 
   Widget _countryCell(Fitness f, ColorScheme cs) {
     final c = f.colo.isNotEmpty ? f.colo : f.country;
-    if (c.isEmpty) return Text('—', style: TextStyle(color: cs.onSurfaceVariant));
+    if (c.isEmpty) {
+      return Text('—', style: TextStyle(color: cs.onSurfaceVariant));
+    }
     final hit = _settings.targetCountry.isNotEmpty &&
         f.country == _settings.targetCountry;
     return Container(
@@ -1223,7 +1455,7 @@ class _EvolutionScreenState extends State<EvolutionScreen>
       primaryAction = _paused ? _resume : null;
     } else {
       primary = Text(getLocalText.s("Start evolution"));
-      primaryAction = _preparing ? null : _start;
+      primaryAction = _preparing || _exporting ? null : _start;
     }
     return SafeArea(
       minimum: const EdgeInsets.fromLTRB(12, 6, 12, 12),
@@ -1246,7 +1478,7 @@ class _EvolutionScreenState extends State<EvolutionScreen>
           if (!_running && _hall.isNotEmpty) ...[
             const SizedBox(width: 8),
             FilledButton.tonalIcon(
-              onPressed: _checked.isEmpty ? null : _saveSelected,
+              onPressed: _checked.isEmpty || _exporting ? null : _saveSelected,
               icon: const Icon(Icons.folder_open),
               label: Text(getLocalText.s(
                 "Save %s",
@@ -1264,23 +1496,6 @@ class _EvolutionScreenState extends State<EvolutionScreen>
 /// оставаться ≥ `jitterMin` (AWG-пара проверяется связью реестра, и «случайный»
 /// максимум меньше минимума дал бы кандидат, который ядро отвергает целиком).
 const _lockedLocus = EvoLocus.jitterMax;
-
-/// Цена прогона в ЗАПРОСАХ (верхняя оценка): successive halving берёт
-/// `attempts[i]` проб у `alive` особей, затем `alive = keepOf(alive)`. Одна
-/// проба — это серия GET'ов по источникам гео (§844: мёртвый адрес стоит
-/// `kGeoUrls.length` запросов, живой — один), поэтому вердикт умножается на их
-/// число. Низкую цену показывать нельзя: пользователь выбирает бюджет по ней.
-int estimateRequests(EvolutionSettings s) {
-  if (s.rungAttempts.isEmpty) return 0;
-  var perGeneration = 0;
-  var alive = s.populationSize;
-  for (final attempts in s.rungAttempts) {
-    if (alive <= 0) break;
-    perGeneration += attempts * alive;
-    alive = s.keepOf(alive);
-  }
-  return perGeneration * s.maxGenerations * kGeoUrls.length;
-}
 
 // ───────────────────────── виджеты ─────────────────────────
 
@@ -1791,7 +2006,10 @@ class _SettingsSheetState extends State<_SettingsSheet> {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final cost = estimateRequests(_s);
+    final cost = estimateRequests(
+      _s,
+      requestsPerVerdict: kGeoUrls.length,
+    );
     return DraggableScrollableSheet(
       expand: false,
       initialChildSize: 0.9,
@@ -1866,6 +2084,13 @@ class _SettingsSheetState extends State<_SettingsSheet> {
                       "Hard stop: every verdict costs up to 3 HTTP probes — the geo check rotates sources"),
                 ),
                 _costLine(cs, cost),
+                _switch(cs,
+                    label: getLocalText.s("Parallel probe batches"),
+                    value: _s.parallelProbes,
+                    onChanged: (v) =>
+                        _patch((s) => s.copyWith(parallelProbes: v)),
+                    hint: getLocalText.s(
+                        "Run two independent probe sessions at once; the ordinary server scanner stays serial")),
                 _slider(
                   cs,
                   label: getLocalText.s("Elite fraction"),
@@ -2271,11 +2496,15 @@ class _SettingsSheetState extends State<_SettingsSheet> {
   Widget _switch(ColorScheme cs,
           {required String label,
           required bool value,
-          required ValueChanged<bool> onChanged}) =>
+          required ValueChanged<bool> onChanged,
+          String? hint}) =>
       SwitchListTile.adaptive(
         dense: true,
         contentPadding: EdgeInsets.zero,
         title: Text(label, style: const TextStyle(fontSize: 12)),
+        subtitle: hint == null
+            ? null
+            : Text(hint, style: const TextStyle(fontSize: 10.5)),
         value: value,
         onChanged: onChanged,
       );

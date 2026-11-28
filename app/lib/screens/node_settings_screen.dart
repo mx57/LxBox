@@ -15,7 +15,7 @@ import '../services/parser/body_decoder.dart' show SourceKind;
 import '../services/preset_nodes_view.dart';
 import '../services/settings_storage.dart';
 import '../services/template_loader.dart';
-import '../services/ui_helpers.dart';
+import '../widgets/ui_helpers.dart';
 import '../models/direction.dart';
 import '../models/node_link.dart';
 import '../models/node_spec.dart';
@@ -24,6 +24,7 @@ import '../models/server_list.dart';
 import '../models/source_dialect.dart';
 import '../models/template_vars.dart';
 import '../models/tls_policy.dart';
+import '../widgets/detour_path_line.dart';
 import '../widgets/detour_target_picker.dart';
 import '../widgets/emoji_picker_button.dart';
 import '../widgets/lx_code_editor.dart';
@@ -40,9 +41,11 @@ import '../services/wireguard/wg_ini_export.dart';
 import '../widgets/masquerade_fields.dart';
 import '../widgets/tls_policy_tiles.dart';
 import '../widgets/auto_group_form.dart';
+import '../widgets/awg_fields.dart';
 import 'node_settings/auto_group_source.dart';
 import 'node_settings/node_document.dart';
 import 'subscriptions_screen/entry_warnings.dart';
+import '../widgets/focus_safe_tab_bar_view.dart';
 
 /// Настройки одиночного сервера (UserServer) ИЛИ члена папки (§237).
 /// Вкладки: **Settings** (Protocol/Server/Tag + эмодзи-пикер + Detour),
@@ -405,6 +408,7 @@ class _NodeSettingsScreenState extends State<NodeSettingsScreen>
       selfDisplayTag: member == null
           ? TagResolver.displayTag(list.tagPrefix, _originalTag)
           : '',
+      selfSourceId: list.id,
     );
     if (target == null || !mounted) return;
     setState(() => _detour = target.link);
@@ -424,6 +428,26 @@ class _NodeSettingsScreenState extends State<NodeSettingsScreen>
           ? list
           : null,
     );
+  }
+
+  /// §752 — предупреждения последней сборки по этому узлу: config-тег из
+  /// обратной карты сборки по самому узлу (суффикс дедупа), иначе display-тег
+  /// с префиксом источника (как ⚠ строки члена папки, §739 итер. 3).
+  List<NodeWarning> _lastBuildWarnings() {
+    final node = _node;
+    if (node == null) return const [];
+    final c = widget.subController;
+    final byTag = c.lastBuildWarningsByTag;
+    if (byTag.isEmpty) return const [];
+    String? tag;
+    for (final e in c.lastEmittedTagMap.entries) {
+      if (identical(e.value, node)) {
+        tag = e.key;
+        break;
+      }
+    }
+    tag ??= TagResolver.displayTag(widget.entry.list.tagPrefix, node.tag);
+    return byTag[tag] ?? const [];
   }
 
   /// §252 — полная цепочка хопов от цели detour вглубь (её собственный
@@ -533,9 +557,7 @@ class _NodeSettingsScreenState extends State<NodeSettingsScreen>
         savedMessage: () => ready.droppedExtras
             ? getLocalText.s(
                 "Only the nodes are saved. The rest of the input is not kept.")
-            : ready.commentsRemoved
-                ? getLocalText.s("Comments were removed.")
-                : getLocalText.s("Saved"));
+            : getLocalText.s("Saved"));
   }
 
   /// §686 — Save вкладки Source auto-узла: запись разбирается строго и
@@ -604,6 +626,35 @@ class _NodeSettingsScreenState extends State<NodeSettingsScreen>
     _sourceCtrl.text = withMasquerade(before, m, dialect: _dialect);
     await _saveSource();
     if (mounted && _containerRaw == before) _sourceCtrl.text = before;
+  }
+
+  Future<void> _saveAwgFields(Map<String, Object?> fields) async {
+    final before = _containerRaw;
+    _sourceCtrl.text = withAwgFields(before, fields, dialect: _dialect);
+    await _saveSource();
+    if (mounted && _containerRaw == before) _sourceCtrl.text = before;
+  }
+
+  Widget _buildAwgFieldsSection(WireguardSpec node) {
+    final raw = _containerRaw;
+    final reason = switch (masqueradeWritability(raw, dialect: _dialect)) {
+      MasqueradeWritability.writable => null,
+      MasqueradeWritability.packedLink => getLocalText.s(
+          "This source is a packed link. AmneziaWG fields can be changed after Edit JSON turns the node into JSON."),
+      MasqueradeWritability.unsupportedFormat => getLocalText.s(
+          "AmneziaWG fields are not supported for this source format."),
+    };
+    return ListenableBuilder(
+      listenable: _sourceCtrl,
+      builder: (context, _) => AwgFieldsSection(
+        key: ValueKey(raw),
+        fields: node.awg!.fields,
+        unavailableReason: reason,
+        sourceDirty: _sourceCtrl.text != raw,
+        sourceHasMasqueradeKeys: masqueradeKeysPresent(raw, dialect: _dialect),
+        onSave: _saveAwgFields,
+      ),
+    );
   }
 
   /// §623 — секция Masquerade узла WireGuard/AmneziaWG. Явный `i1`
@@ -868,7 +919,7 @@ class _NodeSettingsScreenState extends State<NodeSettingsScreen>
         ),
         body: _originalTag.isEmpty
             ? const Center(child: CircularProgressIndicator())
-            : TabBarView(
+            : FocusSafeTabBarView(
                 controller: _tabs,
                 children: [
                   _buildSettingsTab(theme),
@@ -1027,6 +1078,16 @@ class _NodeSettingsScreenState extends State<NodeSettingsScreen>
                 "AmneziaWG 1.5 parameters: decoy packets before the WireGuard handshake."),
               theme),
           _buildMasqueradeSection(wg),
+          if (wg.awg != null) ...[
+            const SizedBox(height: 16),
+            _sectionHeader(
+              getLocalText.s("AmneziaWG parameters"),
+              getLocalText.s(
+                "Server-matched junk, magic headers and AmneziaWG 3.x fields."),
+              theme,
+            ),
+            _buildAwgFieldsSection(wg),
+          ],
         ],
         // §322 — у узла автовыбора detour'а нет: он не соединение, а правило
         // выбора среди членов. Блок не рисуем вовсе (не «серым»).
@@ -1046,15 +1107,27 @@ class _NodeSettingsScreenState extends State<NodeSettingsScreen>
         ),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-          child: Text(
-            // §252 — полная цепочка «как пакет пойдёт»: цель → её собственный
-            // detour → … (detourPathHops), а не только первый хоп.
-            _detour.isEmpty
-                ? getLocalText.s("Traffic goes directly to this server.")
-                : getLocalText.s("Phone → %1\$s → %2\$s → Internet", _detourPath(), _originalTag),
-            style: theme.textTheme.bodySmall
-                ?.copyWith(color: theme.colorScheme.onSurfaceVariant),
-          ),
+          // §252 — полная цепочка «как пакет пойдёт»: цель → её собственный
+          // detour → … (detourPathHops), а не только первый хоп.
+          // §752 — detour снят последней сборкой (§739) — путь перечёркнут,
+          // под ним «идёт напрямую»; слушает контроллер: после пересборки
+          // вид меняется без перезахода.
+          child: _detour.isEmpty
+              ? Text(
+                  getLocalText.s("Traffic goes directly to this server."),
+                  style: theme.textTheme.bodySmall
+                      ?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+                )
+              : ListenableBuilder(
+                  listenable: widget.subController,
+                  builder: (context, _) => DetourPathLine(
+                    path: getLocalText.s("Phone → %1\$s → %2\$s → Internet",
+                        _detourPath(), _originalTag),
+                    directText: getLocalText.s(
+                        "Not applied: the detour is unavailable, traffic goes directly to this server."),
+                    removed: detourRemovedWarning(_lastBuildWarnings()),
+                  ),
+                ),
         ),
         // §636 — TLS: узловое переопределение ручек «TLS Fragmentation».
         const SizedBox(height: 16),
