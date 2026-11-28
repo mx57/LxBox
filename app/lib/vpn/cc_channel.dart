@@ -289,6 +289,11 @@ class CcChannel {
     if (_profilerRefs == 0) await disconnectProfiler();
   }
 
+  @visibleForTesting
+  void resetProfilerRefsForTesting() {
+    _profilerRefs = 0;
+  }
+
   /// §605 — переподнять profilerClient на свежий движок, если его держит хоть
   /// один потребитель. Native `shutdownAll` рвёт клиента на каждой остановке
   /// туннеля, а счётчик в Dart остаётся >0 → без повтора запись «горит» без
