@@ -73,22 +73,23 @@ Keep all existing defaults and constructors source-compatible.
 
 ## Verification
 
-Local results on 2026-11-24:
+Synchronized-tree verification on 2026-11-28:
 
 - `flutter analyze --no-pub`: 0 issues.
-- Focused WARP/evolution/contract/l10n suite: 429 tests passed.
+- Focused WARP/evolution/contract/probe suite: 539 tests passed.
 - `template_check --strict`: 0 failures, 0 warnings.
-- `ui_check --strict`: ru/zh each 2317 keys, 0 missing, 0 orphan, 0 arity errors.
-- `hardcoded_check --strict`: 0 findings in 611 files.
+- `ui_check --strict`: ru/zh each 2436 keys, 0 missing, 0 orphan, 0 arity errors.
+- `hardcoded_check --strict`: 0 findings in 648 files.
 - `kotlin_check --strict`: 0 findings.
 - Docs parity: 0 failures, 0 warnings.
 - Contract lock and both mirrors: hash
-  `350deafd89addfc633745a97c7729b72c3d2981d2f058272b72a614cd06753c4`.
-- `git diff --check`: clean.
+  `895ffb4d43210d6c0cf0e9ed115c70101b92085106da33e33110d95121ebfab1`.
+- Merged staged-line sweep: 0 mixed-script/CJK findings and 0 secret patterns.
+- `git diff --cached --check`: clean.
 
-The full test suite and Android APK/AAB build run in GitHub Actions. No live-device
-smoke or visual UI verification was performed; this remains required before making
-`warpCps` a default.
+The synchronized full CI run and physical-device smoke test are still pending.
+No live-device smoke or visual UI verification was performed; this remains
+required before making `warpCps` a default.
 
 ## Risks and follow-up
 

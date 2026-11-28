@@ -81,9 +81,10 @@ object ProbeSession : CommandServerHandler {
     /// Третья попытка при двух живых сессиях возвращает ошибку и не вытесняет их.
     @Synchronized
     fun start(config: String): Map<String, Any> {
-        // §732 — гейт по статусу службы, а не только по commandClient: тот
-        // появляется лишь на Started, а всё время Starting был null.
-        if (probeMayStart(BoxService.commandClient != null, BoxVpnService.currentStatus)) {
+        // §732 — гейт по состоянию туннеля и живому клиенту ядра: статус
+        // запрещает пробы уже на Starting, CoreSession закрывает окно после
+        // Started, пока commandClient ещё не успел переподключиться.
+        if (probeMayStart(!CoreSession.isUp, TunnelState.status)) {
             return startResult("VPN is running — test uses the live tunnel instead")
         }
         if (sessions.size >= 2) return startResult("probe session capacity reached")
@@ -93,6 +94,10 @@ object ProbeSession : CommandServerHandler {
             BoxApplication.application.filesDir,
             "probes/${java.util.UUID.randomUUID()}",
         )
+        // §747 — ядро в `:bg` грузится лениво: проба без туннеля — одна из
+        // потребностей в нём.
+        runCatching { BoxApplication.ensureLibbox() }
+            .onFailure { return startResult(it.message ?: "core runtime is not available") }
         var cs: CommandServer? = null
         var cl: CommandClient? = null
         var monitorStarted = false

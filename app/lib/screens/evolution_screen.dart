@@ -44,7 +44,7 @@ import '../services/evolution/settings.dart';
 import '../services/format_utils.dart';
 import '../services/l10n/locale_controller.dart';
 import '../services/settings_storage.dart';
-import '../services/ui_helpers.dart';
+import '../widgets/ui_helpers.dart';
 import '../services/usage_region.dart';
 import '../services/warp/awg_profile.dart';
 import '../services/warp/scan/endpoint_scanner.dart' show countryName;

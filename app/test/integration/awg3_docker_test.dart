@@ -391,8 +391,6 @@ Future<void> _expectEcho(_StandLog log) async {
       '--show-error',
       '--max-time',
       '5',
-      '--noproxy',
-      '*',
       '--socks5-hostname',
       '127.0.0.1:18080',
       'http://10.8.3.1:8080/',

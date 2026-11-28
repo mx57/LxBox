@@ -69,8 +69,13 @@ node.
   `Address`/`MTU`/`DNS` before `awg setconf` and applies address and MTU with `ip`.
 - The live fixture uses `<rc 32>` for I3. The pinned userspace core has no `<c>`
   builder; `<c>` is a Linux kernel-module CPS tag and is not exercised here.
+- Setup writes the generated client public key to `client.pub`; the handshake
+  probe must not confuse it with the server key in `[Peer].PublicKey`.
 - The log redactor works on complete lines and has a regression test for a key
   split across process-output chunks.
+- The echo request uses curl's remote-DNS SOCKS5 mode without `--noproxy`.
+  Bypassing proxies would send the container-only address directly from the host
+  instead of through the sing-box tunnel.
 
 Local static verification passed: Docker Compose `config` (including shell-dollar
 escaping), YAML parsing and isolation assertions, `bash -n`, `git diff --check`,

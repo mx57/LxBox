@@ -17,7 +17,7 @@ import 'dart:io' show InternetAddress;
 import 'dart:math';
 import 'dart:typed_data';
 
-import '../../parser/tt_deeplink.dart' show splitHostPort;
+import '../../parser/engine/tlv.dart' show splitHostPort;
 
 class ScanPool {
   const ScanPool({

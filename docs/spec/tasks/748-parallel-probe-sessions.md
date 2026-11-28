@@ -64,20 +64,19 @@ separate without weakening the existing batch limits.
 ## Verification results
 
 - Core package: 5 per-instance/default tests pass.
-- Android JVM: 29/29 tests pass, including registry capacity/concurrency and
-  identity-based interface-listener fan-out.
+- Android JVM on the synchronized `lx.37` AAR: 102/102 tests pass in 10 suites,
+  0 failures, 0 errors, 0 skipped; `:app:compileDebugKotlin` succeeds.
 - Focused Dart probe/settings tests: 22/22 pass.
 - Full evolution suite: 208/208 pass, 0 skipped.
 - `flutter analyze --no-pub`: 0 issues.
 - Strict template, UI, hardcoded-string and Kotlin guards: 0 failures and 0
   warnings; RU/ZH keys are complete.
-- Patched arm64 AAR builds locally and passes the core tests. The local NDK is
-  newer than the core-pinned NDK and emits a reproducibility warning; CI installs
-  the exact pinned NDK.
-- GitHub Actions run `45728984558` completes the Android job successfully. It
-  builds `libbox.aar` from core `f1bac271853eaf13398ce1030c948aebc3aed2e1` with
-  patch `0d6ab30b0b4ce9eed54575910423f3005f1da09ed681fbc36d194a1c60c9877a`,
-  then builds and uploads the 46.8 MB release APK.
+- Patched arm64 AAR builds locally from core
+  `92041d1a1bed6633a153a63d37ccc954f66c2d61` with patch
+  `0d6ab30b0b4ce9eed54575910423f3005f1da09ed681fbc36d194a1c60c9877a`.
+  SHA-256 is `94369e192e0b1127c0574c91cf936479742777ed7a0a9e1fea494c95a2d474a3`,
+  size is 30,272,334 bytes, and core package tests pass.
+- GitHub Actions verification on the synchronized `lx.37` tree is pending.
 - Changed-line sweep: 1,695 added/untracked lines in 26 files, 0 mixed-script or
   CJK findings. Repository-wide baseline scan: 5,446 text files, 211 raw matches
   in pre-existing text (including JSON `\n` false positives); no unrelated cleanup

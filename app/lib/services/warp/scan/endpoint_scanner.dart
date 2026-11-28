@@ -60,7 +60,7 @@ import 'package:flutter/services.dart' show rootBundle;
 import '../../../models/node_spec.dart';
 import '../../../models/tunnel_status.dart';
 import '../../../services/l10n/locale_controller.dart';
-import '../../../services/parser/tt_deeplink.dart' show splitHostPort;
+import '../../parser/engine/tlv.dart' show splitHostPort;
 import '../../../services/parser/mappers/uri_pipeline.dart'
     show parseLinkViaPipeline;
 import '../../../vpn/box_vpn_client.dart';

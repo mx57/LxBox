@@ -45,7 +45,7 @@ void main() {
 
   group('readName — сжатые указатели', () {
     test('указатель 0xc0 в ответе раскрывается в имя из вопроса', () {
-      // заголовок + вопрос a.invalid + A-ответ с imя=указатель на 12.
+      // заголовок + вопрос a.invalid + A-ответ с имя=указатель на 12.
       final bb = BytesBuilder(copy: false);
       void u16(int v) => bb..addByte((v >> 8) & 0xff)..addByte(v & 0xff);
       u16(0x00ab); // ID
