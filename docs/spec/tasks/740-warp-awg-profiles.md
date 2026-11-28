@@ -87,9 +87,16 @@ Synchronized-tree verification on 2026-11-28:
 - Merged staged-line sweep: 0 mixed-script/CJK findings and 0 secret patterns.
 - `git diff --cached --check`: clean.
 
-The synchronized full CI run and physical-device smoke test are still pending.
-No live-device smoke or visual UI verification was performed; this remains
-required before making `warpCps` a default.
+Synchronized full CI run [`46181320541`](https://github.com/mx57/LxBox/actions/runs/46181320541)
+passed on 2026-11-28: 8,591 tests passed, 40 skipped, all strict guards reported
+zero issues, the live AWG3 stand passed, and the Android job produced universal,
+`armeabi-v7a`, `arm64-v8a` and `x86_64` APKs plus an AAB. The CI Android artifacts
+use the development version injected for the feature branch; the separately
+verified local release APK is `2.26.0` (`22600502`).
+
+The physical-device smoke test is still pending. No live-device smoke or visual
+UI verification was performed; this remains required before making `warpCps`
+a default.
 
 ## Risks and follow-up
 

@@ -76,7 +76,10 @@ separate without weakening the existing batch limits.
   `0d6ab30b0b4ce9eed54575910423f3005f1da09ed681fbc36d194a1c60c9877a`.
   SHA-256 is `94369e192e0b1127c0574c91cf936479742777ed7a0a9e1fea494c95a2d474a3`,
   size is 30,272,334 bytes, and core package tests pass.
-- GitHub Actions verification on the synchronized `lx.37` tree is pending.
+- GitHub Actions run `46181320541` passed on 2026-11-28. Its Android job rebuilt
+  the patched `lx.37` AAR from the pinned core and patch above, then produced
+  universal, `armeabi-v7a`, `arm64-v8a` and `x86_64` APKs plus an AAB; both
+  artifact uploads completed successfully.
 - Changed-line sweep: 1,695 added/untracked lines in 26 files, 0 mixed-script or
   CJK findings. Repository-wide baseline scan: 5,446 text files, 211 raw matches
   in pre-existing text (including JSON `\n` false positives); no unrelated cleanup

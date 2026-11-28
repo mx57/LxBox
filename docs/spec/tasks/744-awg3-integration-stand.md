@@ -2,7 +2,7 @@
 
 | Field | Value |
 |-------|-------|
-| Status | In progress |
+| Status | Completed |
 | Start date | 2026-11-25 |
 | Related specs | [`742-awg-node-fields-ui.md`](742-awg-node-fields-ui.md), [`743-verbatim-private-genomes.md`](743-verbatim-private-genomes.md), external audit `GLM_20261125_022835.md` Phase 5 |
 
@@ -47,7 +47,7 @@ node.
 - [x] Compose configuration and workflow YAML pass static validation.
 - [x] The full AWG3 fixture survives the normal emitter without field loss.
 - [x] The integration test is tagged and skips without the explicit opt-in.
-- [ ] With the stand running, handshake and HTTP echo assertions pass.
+- [x] With the stand running, handshake and HTTP echo assertions pass.
 - [x] Manual/nightly workflow uploads the stand log artifact.
 - [x] Local setup and coverage documentation is present.
 - [x] `flutter analyze --no-pub` is clean and the default suite adds no failures
@@ -85,6 +85,12 @@ live test skips without opt-in. All strict l10n, Kotlin and documentation parity
 checks report zero failures and warnings. The full suite reports
 `+8060 ~38 -13`; all 13 failures reproduce on clean `main`, including the
 Windows atomic-rename failure in `routing_dns_tab_sync_test.dart`.
+
+GitHub Actions run `46179705757` passed the live stand on 2026-11-28:
+all three integration tests passed, including `pinned AWG3 server accepts the
+emitted endpoint and carries HTTP`. The sanitized stand log was uploaded.
+Final synchronized CI run `46181320541` passed the same live stand and completed
+the patched-core Android job, uploading all four APK variants and the AAB.
 
 ## Risks and edge cases
 
